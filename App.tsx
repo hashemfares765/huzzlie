@@ -1,4 +1,4 @@
-
+import { supabase } from "./supabaseClient";
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Listing, Language } from './types';
 import { MOCK_LISTINGS, TEXTS, CAR_BRANDS, CAR_MODELS, CITIES, PROPERTY_TRANSACTION_TYPES, JOB_CATEGORIES, CLASSIFIED_CATEGORIES, MOBILE_BRANDS } from './constants';
@@ -13,6 +13,10 @@ import { AdBanner } from './components/AdBanner';
 import { AuthModal } from './components/AuthModal';
 import { BottomNav } from './components/BottomNav';
 import { SplashScreen } from './components/SplashScreen';
+import { Session } from "@supabase/supabase-js";
+import AuthPanel from "./components/AuthPanel";
+
+
 
 // View State Type
 type ViewState = 
@@ -35,21 +39,90 @@ type ViewState =
   | 'browse-classifieds-category';
 
 function App() {
-  const [lang, setLang] = useState<Language>('en');
-  const [listings, setListings] = useState<Listing[]>(MOCK_LISTINGS);
-  const [isLoading, setIsLoading] = useState(true);
-  
-  // Auth State
+const [lang, setLang] = useState<Language>("ar");
+  const [listings, setListings] = useState<Listing[]>([]);
+  const [isLoading, setIsLoading] = useState(true); // splash
+  const [isFetchingListings, setIsFetchingListings] = useState(false);
+
+  // 🔐 Supabase auth session
+  const [session, setSession] = useState<Session | null>(null);
+
+  // Auth State (driven by Supabase)
   const [isLoggedIn, setIsLoggedIn] = useState(false);
-  
-  // User Profile State
+
+  // User Profile State – WILL be filled from Supabase user
   const [userProfile, setUserProfile] = useState({
-    name: 'Huzzlie User',
-    email: 'user@huzzlie.com',
-    phone: '0912345678',
-    location: 'damascus',
-    joinDate: new Date('2023-01-15') // Mock join date
+    name: "",
+    email: "",
+    phone: "",          // you can later sync this via user_metadata if you like
+    location: "damascus",
+    joinDate: new Date()
   });
+
+  // ---------- SUPABASE AUTH SYNC ----------
+
+  // Helper: take a Supabase session and push its data into React state
+  const syncUserFromSession = (currentSession: Session | null) => {
+    const user = currentSession?.user;
+
+    if (!user) {
+      // not logged in
+      setIsLoggedIn(false);
+      // keep phone/location, but clear name/email if you want
+      setUserProfile((prev) => ({
+        ...prev,
+        name: "",
+        email: "",
+        joinDate: new Date()
+      }));
+      return;
+    }
+
+    // logged in
+    setIsLoggedIn(true);
+
+    const metadata = user.user_metadata || {};
+    const fullName =
+      (metadata.full_name as string) ||
+      (metadata.name as string) ||
+      // fallback: use the part before @ in email
+      (user.email ? user.email.split("@")[0] : "Huzzlie User");
+
+    setUserProfile((prev) => ({
+      ...prev,
+      name: fullName,
+      email: user.email ?? prev.email,
+      // Supabase auth user has created_at field
+      joinDate: user.created_at ? new Date(user.created_at) : prev.joinDate
+    }));
+
+    // If you later store phone / location in user_metadata:
+    // phone: (metadata.phone as string) || prev.phone,
+    // location: (metadata.location as string) || prev.location,
+  };
+
+  // On first load + any login/logout, keep state in sync with Supabase
+  useEffect(() => {
+    // 1) Initial session check (e.g. after Google redirect)
+    supabase.auth.getSession().then(({ data }) => {
+      const currentSession = data.session ?? null;
+      setSession(currentSession);
+      syncUserFromSession(currentSession);
+    });
+
+    // 2) Subscribe to future auth changes
+    const {
+      data: { subscription }
+    } = supabase.auth.onAuthStateChange((_event, newSession) => {
+      setSession(newSession);
+      syncUserFromSession(newSession);
+    });
+
+    return () => {
+      subscription.unsubscribe();
+    };
+  }, []);
+
 
   // Filter States
   const [searchTerm, setSearchTerm] = useState('');
@@ -141,6 +214,52 @@ function App() {
     }, 2000);
     return () => clearTimeout(timer);
   }, []);
+
+  useEffect(() => {
+  const fetchListings = async () => {
+    try {
+      setIsFetchingListings(true);
+
+      const { data, error } = await supabase
+        .from("listings")
+        .select("*")
+        .order("createdAt", { ascending: false });
+
+      if (error) {
+        console.error("Error loading listings from Supabase:", error);
+        // fallback to mock data if DB is empty / failing
+        setListings(MOCK_LISTINGS);
+        return;
+      }
+
+      if (!data || data.length === 0) {
+        // no data yet – you can keep your mock listings
+        setListings(MOCK_LISTINGS);
+        return;
+      }
+
+      // Map DB rows -> Listing shape your app expects
+    const mapped: Listing[] = data.map((row: any) => ({
+  ...row,
+  createdAt: row.createdAt ? new Date(row.createdAt).getTime() : undefined,
+
+  // 🔐 map DB column -> TS field
+  userId: row.user_Id ?? undefined,
+}));
+
+
+      setListings(mapped);
+    } catch (err) {
+      console.error("Unexpected error fetching listings:", err);
+      setListings(MOCK_LISTINGS);
+    } finally {
+      setIsFetchingListings(false);
+    }
+  };
+
+  fetchListings();
+}, []);
+
 
   // RTL Effect
   useEffect(() => {
@@ -308,26 +427,155 @@ function App() {
     });
   }, [listings, searchTerm, selectedCity, selectedCategory, showSavedOnly, savedIds, selectedBrand, selectedModel, selectedPropertyType, selectedJobCategory, selectedJobSubCategory, selectedClassifiedCategory, dynamicFilters]);
 
-  const handlePostAd = (newListing: Listing) => {
-    setListings(prev => {
-      // Check if updating existing listing
-      const existingIdx = prev.findIndex(l => l.id === newListing.id);
-      if (existingIdx >= 0) {
-         const updated = [...prev];
-         updated[existingIdx] = newListing;
-         return updated;
-      }
-      return [newListing, ...prev];
-    });
-    setEditingListing(null);
-    setView('home');
-  };
+ const handlePostAd = async (newListing: Listing) => {
+  try {
+    // Is this an update (listing already exists in state)?
+    const isUpdate = listings.some((l) => l.id === newListing.id && newListing.id !== "");
 
-  const handleDeleteListing = (id: string) => {
-    if (window.confirm(lang === 'en' ? 'Are you sure you want to delete this ad?' : 'هل أنت متأكد من حذف هذا الإعلان؟')) {
-        setListings(prev => prev.filter(l => l.id !== id));
+const userId = session?.user?.id || null;
+
+
+    // Common payload for DB (matches your listings table)
+    const payload: any = {
+  title: newListing.title,
+  price: newListing.price,
+  currency: newListing.currency,
+  location: newListing.location,
+  category: newListing.category,
+  imageUrl: newListing.imageUrl,
+  images: newListing.images ?? [],
+  description: newListing.description,
+  postedAt: newListing.postedAt,
+  featured: newListing.featured ?? false,
+  phoneNumber: newListing.phoneNumber,
+
+  // 🔐 NEW – owner of this ad
+  user_Id: userId,
+
+
+  // Motors
+  make: newListing.make,
+  model: newListing.model,
+  year: newListing.year,
+  kilometers: newListing.kilometers,
+  regionalSpec: newListing.regionalSpec,
+  sellerType: newListing.sellerType,
+  trim: newListing.trim,
+  insurance: newListing.insurance,
+  fuelType: newListing.fuelType,
+  transmission: newListing.transmission,
+  // Properties
+  bedrooms: newListing.bedrooms,
+  bathrooms: newListing.bathrooms,
+  propertyType: newListing.propertyType,
+  area: newListing.area,
+  saleType: newListing.saleType,
+  // Mobile
+  mobileBrand: newListing.mobileBrand,
+  mobileModel: newListing.mobileModel,
+  // Jobs
+  jobCategory: newListing.jobCategory,
+  jobSubCategory: newListing.jobSubCategory,
+  // Classifieds
+  classifiedCategory: newListing.classifiedCategory,
+};
+
+
+    let savedRow: any;
+
+    if (isUpdate) {
+      // 🔁 UPDATE existing row
+      const { data, error } = await supabase
+  .from("listings")
+  .update(payload)
+  .eq("id", newListing.id)   // 👈 update the specific row by its UUID
+  .select()
+  .single();
+
+
+      if (error) throw error;
+      savedRow = data;
+    } else {
+      // ➕ INSERT new row (let DB generate UUID id + createdAt)
+      const { data, error } = await supabase
+        .from("listings")
+        .insert(payload)
+        .select()
+        .single();
+
+      if (error) throw error;
+      savedRow = data;
     }
-  };
+
+    // Convert DB row back into your Listing shape
+    const listingFromDb: Listing = {
+      ...newListing,
+      ...savedRow,
+      id: savedRow.id, // use UUID from DB
+      createdAt: savedRow.createdAt
+        ? new Date(savedRow.createdAt).getTime()
+        : newListing.createdAt,
+        userId: savedRow.user_Id ?? userId ?? undefined,  // 👈 add this line
+    };
+
+    setListings((prev) => {
+      const idx = prev.findIndex((l) => l.id === listingFromDb.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = listingFromDb;
+        return copy;
+      }
+      return [listingFromDb, ...prev];
+    });
+  } catch (err) {
+    console.error("Error saving listing to Supabase:", err);
+    alert("Failed to save your ad. Please try again.");
+  } finally {
+    setEditingListing(null);
+    setView("home");
+  }
+};
+
+
+  const handleDeleteListing = async (id: string) => {
+  if (
+    !window.confirm(
+      lang === "en"
+        ? "Are you sure you want to delete this ad?"
+        : "هل أنت متأكد من حذف هذا الإعلان؟"
+    )
+  ) {
+    return;
+  }
+
+  try {
+    const { error } = await supabase
+      .from("listings")
+      .delete()
+      .eq("id", id)
+      .eq("user_Id", session?.user?.id);  // only delete your own
+
+    if (error) {
+      console.error("Error deleting listing from Supabase:", error);
+      alert(
+        lang === "en"
+          ? "Failed to delete the ad. Please try again."
+          : "فشل حذف الإعلان، حاول مرة أخرى."
+      );
+      return;
+    }
+
+    // ✅ if Supabase delete successful, update local state
+    setListings((prev) => prev.filter((l) => l.id !== id));
+  } catch (err) {
+    console.error("Unexpected error deleting listing:", err);
+    alert(
+      lang === "en"
+        ? "Something went wrong. Please try again."
+        : "حدث خطأ ما. حاول مرة أخرى."
+    );
+  }
+};
 
   const handleEditListing = (listing: Listing) => {
     setEditingListing(listing);
@@ -405,11 +653,12 @@ function App() {
     }
   };
 
-  const handleLogout = () => {
-    setIsLoggedIn(false);
-    setShowProfile(false);
-    goHome();
-  };
+  const handleLogout = async () => {
+  await supabase.auth.signOut();   // 🔹 actually log out from backend
+  setIsLoggedIn(false);
+  setShowProfile(false);
+  goHome();
+};
 
   const handleSaveSettings = () => {
     setUserProfile(settingsForm);
@@ -867,7 +1116,10 @@ function App() {
     );
     
     // Find user's listings
-    const myListings = listings.filter(l => l.isMine);
+// Find listings that belong to the logged-in user
+const myListings = session
+  ? listings.filter((l) => l.userId === session.user.id)
+  : [];
 
     return (
       <div className="max-w-4xl mx-auto px-4 py-8">
@@ -876,18 +1128,30 @@ function App() {
               <div className="absolute top-0 left-0 w-full h-full opacity-20">
                   <div className="absolute top-1/2 right-0 w-64 h-64 bg-white rounded-full mix-blend-overlay blur-3xl"></div>
               </div>
-              <div className="relative z-10 flex items-center gap-6">
-                  <div className="w-20 h-20 rounded-full bg-white/20 backdrop-blur-sm flex items-center justify-center text-3xl border-2 border-white/50">
-                    {userProfile.name.charAt(0).toUpperCase()}
-                  </div>
-                  <div>
-                    <h1 className="text-2xl font-bold">{userProfile.name}</h1>
-                    <p className="opacity-90">{userProfile.email}</p>
-                    <p className="text-sm mt-2 opacity-75 bg-primary-700 inline-block px-2 py-1 rounded">
-                        {TEXTS.memberSince[lang]} {memberSinceDate}
-                    </p>
-                  </div>
-              </div>
+            <div className="relative z-10 flex items-center justify-between gap-6">
+  {/* Left: avatar + info */}
+  <div className="flex items-center gap-6">
+    <div className="w-20 h-20 rounded-full bg-white/20 backdrop-blur-sm flex items-center justify-center text-3xl border-2 border-white/50">
+      {userProfile.name.charAt(0).toUpperCase()}
+    </div>
+    <div>
+      <h1 className="text-2xl font-bold">{userProfile.name}</h1>
+      <p className="opacity-90">{userProfile.email}</p>
+      <p className="text-sm mt-2 opacity-75 bg-primary-700 inline-block px-2 py-1 rounded">
+        {TEXTS.memberSince[lang]} {memberSinceDate}
+      </p>
+    </div>
+  </div>
+
+  {/* Right: logout button */}
+  <button
+    onClick={handleLogout}
+    className="px-4 py-2 bg-white/10 hover:bg-white/20 text-sm font-semibold rounded-lg border border-white/30 transition-colors"
+  >
+    {lang === "en" ? "Log out" : "تسجيل الخروج"}
+  </button>
+</div>
+
           </div>
           
           <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x rtl:md:divide-x-reverse border-b border-gray-100">

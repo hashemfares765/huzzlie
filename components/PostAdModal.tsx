@@ -1,10 +1,4 @@
-
-
-
-
-
-
-
+import { supabase } from "../supabaseClient";
 import React, { useState, useEffect } from 'react';
 import { Language, Listing } from '../types';
 import { TEXTS, CATEGORIES, CITIES, CAR_BRANDS } from '../constants';
@@ -16,6 +10,9 @@ interface PostAdModalProps {
   onSubmit: (listing: Listing) => void;
   lang: Language;
 }
+
+// 🔹 Supabase storage bucket name
+const STORAGE_BUCKET = "listing-images";
 
 export const PostAdModal: React.FC<PostAdModalProps> = ({ isOpen, onClose, onSubmit, lang }) => {
   const [title, setTitle] = useState('');
@@ -52,12 +49,47 @@ export const PostAdModal: React.FC<PostAdModalProps> = ({ isOpen, onClose, onSub
     setIsGenerating(false);
   };
 
-  const handleImageChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files) {
-      const fileArray = Array.from(e.target.files);
-      const urlArray = fileArray.map(file => URL.createObjectURL(file as File));
-      setImages(prev => [...prev, ...urlArray]);
+  // 🔹 NEW: upload to Supabase and store public URLs (no more blob: URLs)
+  const handleImageChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target as HTMLInputElement;
+    const files = Array.from(input.files ?? []) as File[];
+
+    console.log("Selected files (modal):", files);
+    if (files.length === 0) return;
+
+    const uploadedUrls: string[] = [];
+
+    for (const file of files) {
+      const ext = file.name.split(".").pop();
+      const fileName = `${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2)}.${ext}`;
+      const filePath = `listing-images/${fileName}`;
+
+      const { data, error } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .upload(filePath, file);
+
+      if (error || !data) {
+        console.error("Error uploading file to Supabase (modal):", error?.message);
+        continue;
+      }
+
+      const {
+        data: { publicUrl },
+      } = supabase.storage.from(STORAGE_BUCKET).getPublicUrl(data.path);
+
+      uploadedUrls.push(publicUrl);
     }
+
+    console.log("Uploaded URLs (modal):", uploadedUrls);
+
+    if (uploadedUrls.length === 0) return;
+
+    setImages(prev => [...prev, ...uploadedUrls]);
+
+    // allow re-selecting the same file again
+    input.value = "";
   };
 
   const removeImage = (index: number) => {

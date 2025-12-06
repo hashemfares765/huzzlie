@@ -9,6 +9,8 @@ export interface Category {
 }
 
 export interface Listing {
+  userId?: string; // Supabase auth user id who created the listing
+
   id: string;
   title: string;
   price: number;
